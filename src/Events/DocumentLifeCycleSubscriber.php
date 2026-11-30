@@ -73,6 +73,7 @@ final readonly class DocumentLifeCycleSubscriber
         /*
          * Old file still exists: this is a rename, not a file replacement (DocumentFactory::updateDocument
          * deletes the old file first). A rename must not change how the stored file is served.
+         * Both names are compared as stored (Document::setFilename transliterates them to ASCII).
          */
         $newExtension = strtolower(pathinfo($args->getNewValue('filename'), PATHINFO_EXTENSION));
         if (strtolower(pathinfo($args->getOldValue('filename'), PATHINFO_EXTENSION)) !== $newExtension) {
@@ -142,7 +143,7 @@ final readonly class DocumentLifeCycleSubscriber
                 $this->documentsStorage->delete($documentPath);
             }
             $this->cleanFileDirectory($this->getDocumentFolderPath($document));
-        } catch (UnableToDeleteFile|DocumentWithoutFileException) {
+        } catch (UnableToDeleteFile|DocumentWithoutFileException $e) {
             // Do not prevent entity deletion when document does not have any file on system.
             // Do not prevent entity deletion when file cannot be deleted (permissions issue).
         }
