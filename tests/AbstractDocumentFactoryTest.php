@@ -70,15 +70,18 @@ final class AbstractDocumentFactoryTest extends TestCase
 
     public function testGetDocumentRejectsForbiddenFileType(): void
     {
-        $path = tempnam(sys_get_temp_dir(), 'roadiz_test_').'.php';
+        $base = (string) tempnam(sys_get_temp_dir(), 'roadiz_test_');
+        $path = $base . '.php';
         file_put_contents($path, '<?php echo "evil"; ?>');
 
         try {
             $this->expectException(DocumentTypeNotAllowedException::class);
             $this->createFactory()->setFile(new File($path))->getDocument();
         } finally {
-            if (file_exists($path)) {
-                unlink($path);
+            foreach ([$base, $path] as $tmpFile) {
+                if (file_exists($tmpFile)) {
+                    unlink($tmpFile);
+                }
             }
         }
     }
@@ -96,7 +99,8 @@ final class AbstractDocumentFactoryTest extends TestCase
      */
     public function testGetDocumentSanitizesSvgContentBeforeStorage(string $extension): void
     {
-        $path = tempnam(sys_get_temp_dir(), 'roadiz_test_').'.'.$extension;
+        $base = (string) tempnam(sys_get_temp_dir(), 'roadiz_test_');
+        $path = $base . '.' . $extension;
         file_put_contents(
             $path,
             '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="1" height="1"/></svg>'
@@ -136,8 +140,10 @@ final class AbstractDocumentFactoryTest extends TestCase
         try {
             $factory->setFile(new File($path))->getDocument();
         } finally {
-            if (file_exists($path)) {
-                unlink($path);
+            foreach ([$base, $path] as $tmpFile) {
+                if (file_exists($tmpFile)) {
+                    unlink($tmpFile);
+                }
             }
         }
 
