@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace RZ\Roadiz\Documents;
 
+use DOMNamedNodeMap;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use RZ\Roadiz\Documents\Models\DocumentInterface;
@@ -15,41 +16,52 @@ final class SvgSizeResolver
 
     public function __construct(
         private readonly DocumentInterface $document,
-        private readonly FilesystemOperator $documentsStorage,
+        private readonly FilesystemOperator $documentsStorage
     ) {
     }
 
     /**
      * @return array|null [$x, $y, $width, $height]
      */
-    private function getViewBoxAttributes(): ?array
+    protected function getViewBoxAttributes(): ?array
     {
-        $viewBox = $this->getSvgNodeAttributes()->getNamedItem('viewBox');
-        if (null !== $viewBox && '' !== $viewBox->textContent) {
-            return explode(' ', $viewBox->textContent);
-        }
-
-        return null;
-    }
-
-    private function getIntegerAttribute(string $name): ?int
-    {
-        $attribute = $this->getSvgNodeAttributes()->getNamedItem($name);
-        if (
-            null !== $attribute
-            && '' !== $attribute->textContent
-            && !\str_contains($attribute->textContent, '%')
-        ) {
-            return (int) $attribute->textContent;
+        try {
+            $viewBox = $this->getSvgNodeAttributes()->getNamedItem('viewBox');
+            if (null !== $viewBox && $viewBox->textContent !== "") {
+                return explode(' ', $viewBox->textContent);
+            }
+        } catch (\RuntimeException $exception) {
+            return null;
         }
 
         return null;
     }
 
     /**
-     * First, find width attr, then resolve width from viewBox, 0 when the SVG has neither.
+     * @param string $name
+     * @return int|null
+     */
+    protected function getIntegerAttribute(string $name): ?int
+    {
+        try {
+            $attribute = $this->getSvgNodeAttributes()->getNamedItem($name);
+            if (
+                null !== $attribute
+                && $attribute->textContent !== ""
+                && !\str_contains($attribute->textContent, '%')
+            ) {
+                return (int) $attribute->textContent;
+            }
+        } catch (\RuntimeException $exception) {
+            return null;
+        }
+        return null;
+    }
+
+    /**
+     * First, find width attr, then resolve width from viewBox.
      *
-     * @throws \RuntimeException when the file cannot be read or is not an SVG
+     * @return int
      */
     public function getWidth(): int
     {
@@ -61,7 +73,6 @@ final class SvgSizeResolver
         $viewBoxAttr = $this->getViewBoxAttributes();
         if (null !== $viewBoxAttr) {
             [$x, $y, $width, $height] = $viewBoxAttr;
-
             return (int) $width;
         }
 
@@ -69,9 +80,9 @@ final class SvgSizeResolver
     }
 
     /**
-     * First, find height attr, then resolve height from viewBox, 0 when the SVG has neither.
+     * First, find height attr, then resolve height from viewBox.
      *
-     * @throws \RuntimeException when the file cannot be read or is not an SVG
+     * @return int
      */
     public function getHeight(): int
     {
@@ -82,7 +93,6 @@ final class SvgSizeResolver
         $viewBoxAttr = $this->getViewBoxAttributes();
         if (null !== $viewBoxAttr) {
             [$x, $y, $width, $height] = $viewBoxAttr;
-
             return (int) $height;
         }
 
@@ -104,7 +114,7 @@ final class SvgSizeResolver
 
     private function getSvgNodeAttributes(): \DOMNamedNodeMap
     {
-        /** @var \DOMNamedNodeMap|null $attributes */
+        /** @var DOMNamedNodeMap|null $attributes */
         $attributes = $this->getSvgNode()->attributes;
         if (null === $attributes) {
             throw new \RuntimeException('SVG tag <svg> does not contain any attribute');
@@ -123,15 +133,12 @@ final class SvgSizeResolver
             if (null === $mountPath) {
                 throw new \RuntimeException('SVG does not have file.');
             }
-            $xmlDocument = new \DOMDocument();
+            $this->xmlDocument = new \DOMDocument();
             $svgSource = $this->documentsStorage->read($mountPath);
-            // No network access, and entities are not expanded.
-            if ('' === $svgSource || false === @$xmlDocument->loadXML($svgSource, \LIBXML_NONET)) {
+            if (false === $this->xmlDocument->loadXML($svgSource)) {
                 throw new \RuntimeException(sprintf('SVG (%s) could not be loaded.', $mountPath));
             }
-            $this->xmlDocument = $xmlDocument;
         }
-
         return $this->xmlDocument;
     }
 }

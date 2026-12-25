@@ -9,6 +9,7 @@ use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use League\Flysystem\MountManager;
 use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 use RZ\Roadiz\Documents\Exceptions\DocumentTypeNotAllowedException;
 use RZ\Roadiz\Documents\Models\DocumentInterface;
 use RZ\Roadiz\Documents\Models\FileHashInterface;
@@ -16,88 +17,96 @@ use RZ\Roadiz\Documents\Models\FolderInterface;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\HttpFoundation\File\File;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
-use Symfony\Contracts\Service\ResetInterface;
 
 /**
  * Create documents from UploadedFile.
  *
  * Factory methods do not flush, only persist in order to use it in loops.
  */
-abstract class AbstractDocumentFactory implements ResetInterface
+abstract class AbstractDocumentFactory
 {
+    private LoggerInterface $logger;
     private ?File $file = null;
     private ?FolderInterface $folder = null;
+    private FilesystemOperator $documentsStorage;
+    private DocumentFinderInterface $documentFinder;
 
     public function __construct(
-        protected readonly FilesystemOperator $documentsStorage,
-        protected readonly DocumentFinderInterface $documentFinder,
-        protected readonly LoggerInterface $logger,
+        FilesystemOperator $documentsStorage,
+        DocumentFinderInterface $documentFinder,
+        ?LoggerInterface $logger = null
     ) {
         if (!$documentsStorage instanceof MountManager) {
             trigger_error('Document Storage must be a MountManager to address public and private files.', E_USER_WARNING);
         }
+        $this->documentsStorage = $documentsStorage;
+        $this->documentFinder = $documentFinder;
+        $this->logger = $logger ?? new NullLogger();
     }
 
+    /**
+     * @return File
+     */
     public function getFile(): File
     {
         if (null === $this->file) {
             throw new \BadMethodCallException('File should be defined before using it.');
         }
-
         return $this->file;
     }
 
     /**
+     * @param  File $file
      * @return $this
      */
     public function setFile(File $file): static
     {
         $this->file = $file;
-
         return $this;
     }
 
+    /**
+     * @return FolderInterface|null
+     */
     public function getFolder(): ?FolderInterface
     {
         return $this->folder;
     }
 
     /**
+     * @param FolderInterface|null $folder
      * @return $this
      */
     public function setFolder(?FolderInterface $folder = null): static
     {
         $this->folder = $folder;
-
         return $this;
     }
 
     /**
-     * The file and folder set by a request never outlive it: the next document would be stored with them.
-     */
-    #[\Override]
-    public function reset(): void
-    {
-        $this->file = null;
-        $this->folder = null;
-    }
-
-    /**
      * Special case for SVG without XML statement.
+     *
+     * @param DocumentInterface $document
      */
     protected function parseSvgMimeType(DocumentInterface $document): void
     {
         if (
-            ('text/plain' === $document->getMimeType() || 'text/html' === $document->getMimeType())
-            && preg_match('#\.svg$#', $document->getFilename())
+            ($document->getMimeType() === 'text/plain' || $document->getMimeType() === 'text/html') &&
+            preg_match('#\.svg$#', $document->getFilename())
         ) {
             $this->logger->debug('Uploaded a SVG without xml declaration. Presuming it’s a valid SVG file.');
             $document->setMimeType('image/svg+xml');
         }
     }
 
+    /**
+     * @return DocumentInterface
+     */
     abstract protected function createDocument(): DocumentInterface;
 
+    /**
+     * @param DocumentInterface $document
+     */
     abstract protected function persistDocument(DocumentInterface $document): void;
 
     protected function getHashAlgorithm(): string
@@ -111,7 +120,7 @@ abstract class AbstractDocumentFactory implements ResetInterface
      * Other XML files (.xml, .kml, .gpx, .rdf…) are data files: they are stored, and the web server must sandbox them.
      *
      * SVG is intentionally excluded: it is a legitimate image type. Its content is
-     * sanitized synchronously by sanitizeSvgFileIfNeeded() before storage, and reprocessed
+     * sanitized synchronously by getSanitizedSvg() before storage, and reprocessed
      * asynchronously by DocumentSvgMessageHandler afterward.
      *
      * @return string[]
@@ -133,7 +142,7 @@ abstract class AbstractDocumentFactory implements ResetInterface
     }
 
     /**
-     * Checks every extension of the filename (what follows its first dot) against the forbidden ones,
+     * Checks every dot-separated segment of the filename, except its base name, against the forbidden extensions,
      * so double extensions (e.g. "shell.php.jpg") and leading-dot files (e.g. ".htaccess") are caught.
      */
     public function isFilenameAllowed(string $filename): bool
@@ -249,15 +258,15 @@ abstract class AbstractDocumentFactory implements ResetInterface
      * Create a document from UploadedFile, Be careful, this method does not flush, only
      * persists current Document.
      *
-     * @param bool $allowEmpty      Default false, requires a local file to create new document entity
+     * @param bool $allowEmpty Default false, requires a local file to create new document entity
      * @param bool $allowDuplicates Default false, always import new document even if file already exists
-     *
+     * @return null|DocumentInterface
      * @throws FilesystemException
      * @throws DocumentTypeNotAllowedException
      */
     public function getDocument(bool $allowEmpty = false, bool $allowDuplicates = false): ?DocumentInterface
     {
-        if (false === $allowEmpty) {
+        if ($allowEmpty === false) {
             // Getter throw exception on null file
             $file = $this->getFile();
         } else {
@@ -283,10 +292,10 @@ abstract class AbstractDocumentFactory implements ResetInterface
             $existingDocument = $this->documentFinder->findOneByHashAndAlgorithm($fileHash, $this->getHashAlgorithm());
             // Never reuse a private document: its file and metadata must not be shared with the uploader.
             if (null !== $existingDocument && !$existingDocument->isPrivate()) {
-                /*
-                 * If existing document is a RAW, serve its downscaled version
-                 */
-                if (null !== $existingDownscaledDocument = $existingDocument->getDownscaledDocument()) {
+                if (
+                    $existingDocument->isRaw() &&
+                    null !== $existingDownscaledDocument = $existingDocument->getDownscaledDocument()
+                ) {
                     $existingDocument = $existingDownscaledDocument;
                 }
                 if (null !== $this->folder) {
@@ -296,11 +305,7 @@ abstract class AbstractDocumentFactory implements ResetInterface
                 $this->logger->info(sprintf(
                     'File %s already exists with same checksum, do not upload it twice.',
                     $existingDocument->getFilename()
-                ), [
-                    'path' => $existingDocument->getMountPath(),
-                ]);
-                (new Filesystem())->remove($file->getPathname());
-
+                ));
                 return $existingDocument;
             }
         }
@@ -316,8 +321,8 @@ abstract class AbstractDocumentFactory implements ResetInterface
         $this->parseSvgMimeType($document);
 
         if (
-            $document instanceof FileHashInterface
-            && false !== $fileHash
+            $document instanceof FileHashInterface &&
+            false !== $fileHash
         ) {
             $document->setFileHash($fileHash);
             $document->setFileHashAlgorithm($this->getHashAlgorithm());
@@ -338,6 +343,8 @@ abstract class AbstractDocumentFactory implements ResetInterface
     /**
      * Updates a document from UploadedFile, Be careful, this method does not flush.
      *
+     * @param DocumentInterface $document
+     * @return DocumentInterface
      * @throws FilesystemException
      * @throws DocumentTypeNotAllowedException
      */
@@ -354,7 +361,10 @@ abstract class AbstractDocumentFactory implements ResetInterface
 
         $this->assertFileTypeIsAllowed($this->getFileName());
         // Before the previous file is deleted: an SVG may be refused.
-        $cleanSvg = $this->getSanitizedSvg($file, $file instanceof UploadedFile ? $file->getClientMimeType() : $file->getMimeType());
+        $cleanSvg = $this->getSanitizedSvg(
+            $file,
+            $file instanceof UploadedFile ? $file->getClientMimeType() : $file->getMimeType()
+        );
 
         if ($document->isLocal() && null !== $mountPath = $document->getMountPath()) {
             /*
@@ -376,7 +386,7 @@ abstract class AbstractDocumentFactory implements ResetInterface
                 }
             }
 
-            $document->setFolder(DocumentFolderGenerator::generateFolderName());
+            $document->setFolder(\mb_substr(hash("crc32b", date('YmdHi')), 0, 12));
         }
 
         $document->setFilename($this->getFileName());
@@ -393,6 +403,9 @@ abstract class AbstractDocumentFactory implements ResetInterface
     }
 
     /**
+     * @param File $localFile
+     * @param DocumentInterface $document
+     * @return void
      * @throws FilesystemException
      */
     public function moveFile(File $localFile, DocumentInterface $document): void
@@ -410,6 +423,9 @@ abstract class AbstractDocumentFactory implements ResetInterface
         }
     }
 
+    /**
+     * @return string
+     */
     protected function getFileName(): string
     {
         $file = $this->getFile();
@@ -418,8 +434,8 @@ abstract class AbstractDocumentFactory implements ResetInterface
             $fileName = $file->getClientOriginalName();
         } elseif (
             $file instanceof DownloadedFile
-            && null !== $file->getOriginalFilename()
-            && '' !== $file->getOriginalFilename()
+            && $file->getOriginalFilename() !== null
+            && $file->getOriginalFilename() !== ''
         ) {
             $fileName = $file->getOriginalFilename();
         } else {
@@ -432,6 +448,9 @@ abstract class AbstractDocumentFactory implements ResetInterface
     /**
      * Create a Document from an external URL.
      *
+     * @param string $downloadUrl
+     *
+     * @return DocumentInterface|null
      * @throws FilesystemException
      */
     public function getDocumentFromUrl(string $downloadUrl): ?DocumentInterface
@@ -440,7 +459,6 @@ abstract class AbstractDocumentFactory implements ResetInterface
         if (null !== $downloadedFile) {
             return $this->setFile($downloadedFile)->getDocument();
         }
-
         return null;
     }
 }
