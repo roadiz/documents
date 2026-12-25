@@ -5,9 +5,8 @@ declare(strict_types=1);
 namespace RZ\Roadiz\Documents\Console;
 
 use Doctrine\Persistence\ManagerRegistry;
-use Intervention\Image\Exceptions\DecoderException;
+use Intervention\Image\Exception\NotReadableException;
 use Intervention\Image\ImageManager;
-use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use RZ\Roadiz\Documents\Models\DocumentInterface;
 use RZ\Roadiz\Documents\Models\SizeableInterface;
@@ -33,7 +32,6 @@ class DocumentSizeCommand extends AbstractDocumentCommand
         $this->imageReader = $imageReader ?? new StoredImageReader($imageManager, $documentsStorage);
     }
 
-    #[\Override]
     protected function configure(): void
     {
         $this->setName('documents:size')
@@ -41,7 +39,6 @@ class DocumentSizeCommand extends AbstractDocumentCommand
         ;
     }
 
-    #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $this->io = new SymfonyStyle($input, $output);
@@ -75,7 +72,7 @@ class DocumentSizeCommand extends AbstractDocumentCommand
                 [$width, $height] = $this->imageReader->readSize($mountPath);
                 $document->setImageWidth($width);
                 $document->setImageHeight($height);
-            } catch (DecoderException|FilesystemException) {
+            } catch (NotReadableException $exception) {
                 /*
                  * Do nothing
                  * just return 0 width and height

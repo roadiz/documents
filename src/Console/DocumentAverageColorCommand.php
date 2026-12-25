@@ -5,9 +5,8 @@ declare(strict_types=1);
 namespace RZ\Roadiz\Documents\Console;
 
 use Doctrine\Persistence\ManagerRegistry;
-use Intervention\Image\Exceptions\DecoderException;
+use Intervention\Image\Exception\NotReadableException;
 use Intervention\Image\ImageManager;
-use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use RZ\Roadiz\Documents\AverageColorResolver;
 use RZ\Roadiz\Documents\Models\AdvancedDocumentInterface;
@@ -33,7 +32,6 @@ class DocumentAverageColorCommand extends AbstractDocumentCommand
         $this->imageReader = $imageReader ?? new StoredImageReader($imageManager, $documentsStorage);
     }
 
-    #[\Override]
     protected function configure(): void
     {
         $this->setName('documents:color')
@@ -41,7 +39,6 @@ class DocumentAverageColorCommand extends AbstractDocumentCommand
         ;
     }
 
-    #[\Override]
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
         $this->io = new SymfonyStyle($input, $output);
@@ -64,7 +61,7 @@ class DocumentAverageColorCommand extends AbstractDocumentCommand
         try {
             $mediumColor = (new AverageColorResolver())->getAverageColor($this->imageReader->read($mountPath));
             $document->setImageAverageColor($mediumColor);
-        } catch (DecoderException|FilesystemException) {
+        } catch (NotReadableException $exception) {
             /*
              * Do nothing
              * just return 0 width and height
