@@ -9,104 +9,98 @@ use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use League\Flysystem\MountManager;
 use Psr\Log\LoggerInterface;
-use Psr\Log\NullLogger;
 use RZ\Roadiz\Documents\Exceptions\DocumentTypeNotAllowedException;
+use RZ\Roadiz\Documents\Models\DisplayableInterface;
 use RZ\Roadiz\Documents\Models\DocumentInterface;
 use RZ\Roadiz\Documents\Models\FileHashInterface;
 use RZ\Roadiz\Documents\Models\FolderInterface;
+use RZ\Roadiz\Documents\Models\SizeableInterface;
+use RZ\Roadiz\Documents\Models\TimeableInterface;
 use Symfony\Component\Filesystem\Filesystem;
 use Symfony\Component\HttpFoundation\File\File;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
+use Symfony\Contracts\Service\ResetInterface;
 
 /**
  * Create documents from UploadedFile.
  *
  * Factory methods do not flush, only persist in order to use it in loops.
  */
-abstract class AbstractDocumentFactory
+abstract class AbstractDocumentFactory implements ResetInterface
 {
-    private LoggerInterface $logger;
     private ?File $file = null;
     private ?FolderInterface $folder = null;
-    private FilesystemOperator $documentsStorage;
-    private DocumentFinderInterface $documentFinder;
 
     public function __construct(
-        FilesystemOperator $documentsStorage,
-        DocumentFinderInterface $documentFinder,
-        ?LoggerInterface $logger = null
+        protected readonly FilesystemOperator $documentsStorage,
+        protected readonly DocumentFinderInterface $documentFinder,
+        protected readonly LoggerInterface $logger,
     ) {
         if (!$documentsStorage instanceof MountManager) {
             trigger_error('Document Storage must be a MountManager to address public and private files.', E_USER_WARNING);
         }
-        $this->documentsStorage = $documentsStorage;
-        $this->documentFinder = $documentFinder;
-        $this->logger = $logger ?? new NullLogger();
     }
 
-    /**
-     * @return File
-     */
     public function getFile(): File
     {
         if (null === $this->file) {
             throw new \BadMethodCallException('File should be defined before using it.');
         }
+
         return $this->file;
     }
 
     /**
-     * @param  File $file
      * @return $this
      */
     public function setFile(File $file): static
     {
         $this->file = $file;
+
         return $this;
     }
 
-    /**
-     * @return FolderInterface|null
-     */
     public function getFolder(): ?FolderInterface
     {
         return $this->folder;
     }
 
     /**
-     * @param FolderInterface|null $folder
      * @return $this
      */
     public function setFolder(?FolderInterface $folder = null): static
     {
         $this->folder = $folder;
+
         return $this;
     }
 
     /**
+     * The file and folder set by a request never outlive it: the next document would be stored with them.
+     */
+    #[\Override]
+    public function reset(): void
+    {
+        $this->file = null;
+        $this->folder = null;
+    }
+
+    /**
      * Special case for SVG without XML statement.
-     *
-     * @param DocumentInterface $document
      */
     protected function parseSvgMimeType(DocumentInterface $document): void
     {
         if (
-            ($document->getMimeType() === 'text/plain' || $document->getMimeType() === 'text/html') &&
-            preg_match('#\.svg$#', $document->getFilename())
+            ('text/plain' === $document->getMimeType() || 'text/html' === $document->getMimeType())
+            && preg_match('#\.svg$#', $document->getFilename())
         ) {
             $this->logger->debug('Uploaded a SVG without xml declaration. Presuming it’s a valid SVG file.');
             $document->setMimeType('image/svg+xml');
         }
     }
 
-    /**
-     * @return DocumentInterface
-     */
     abstract protected function createDocument(): DocumentInterface;
 
-    /**
-     * @param DocumentInterface $document
-     */
     abstract protected function persistDocument(DocumentInterface $document): void;
 
     protected function getHashAlgorithm(): string
@@ -116,6 +110,8 @@ abstract class AbstractDocumentFactory
 
     /**
      * Web-executable file extensions that must never be stored, whatever their declared MIME type.
+     *
+     * Other XML files (.xml, .kml, .gpx, .rdf…) are data files: they are stored, and the web server must sandbox them.
      *
      * SVG is intentionally excluded: it is a legitimate image type. Its content is
      * sanitized synchronously by sanitizeSvgFileIfNeeded() before storage, and reprocessed
@@ -135,11 +131,12 @@ abstract class AbstractDocumentFactory
             'htaccess', 'htpasswd',
             // Browser-executable
             'html', 'htm', 'xhtml', 'xht', 'hta', 'mht', 'mhtml', 'js', 'mjs', 'swf',
+            'svgz', 'rss', 'atom', 'xspf', 'xsl', 'xslt', 'xul', 'xbl', 'htc',
         ];
     }
 
     /**
-     * Checks every dot-separated segment of the filename against the forbidden extensions,
+     * Checks every extension of the filename (what follows its first dot) against the forbidden ones,
      * so double extensions (e.g. "shell.php.jpg") and leading-dot files (e.g. ".htaccess") are caught.
      */
     public function isFilenameAllowed(string $filename): bool
@@ -156,8 +153,8 @@ abstract class AbstractDocumentFactory
         // Also check the name as it is stored (transliterated to ASCII), so look-alike
         // characters cannot spell a forbidden extension.
         $segments = [
-            ...explode('.', strtolower($filename)),
-            ...explode('.', DownloadedFile::sanitizeFilename($filename)),
+            ...\array_slice(explode('.', strtolower($filename)), 1),
+            ...\array_slice(explode('.', DownloadedFile::sanitizeFilename($filename)), 1),
         ];
 
         foreach ($segments as $segment) {
@@ -184,24 +181,29 @@ abstract class AbstractDocumentFactory
      * Sanitize SVG file content on disk before it is moved to its final storage location.
      *
      * SVG cannot be denylisted by extension (legitimate image type), but it can carry
-     * inline <script>/event-handler XSS. Declared MIME is attacker-controlled, so this
-     * also triggers on a ".svg" filename regardless of the declared MIME type. This runs
+     * inline <script>/event-handler XSS. Declared MIME and file name are chosen by the sender, so
+     * this also triggers on an SVG content regardless of both. This runs
      * synchronously (unlike the async DocumentSvgMessageHandler triggered after storage)
      * so no unsanitized SVG is ever servable, even briefly.
+     *
+     * @return string|null the sanitized content, null when the file is not an SVG
+     *
+     * @throws DocumentTypeNotAllowedException when it cannot be sanitized
      */
-    private function sanitizeSvgFileIfNeeded(File $file, DocumentInterface $document): void
+    private function getSanitizedSvg(File $file, ?string $mimeType): ?string
     {
-        $isSvg = 'image/svg+xml' === $document->getMimeType()
+        $isSvg = 'image/svg+xml' === $mimeType
             // Stored name (transliterated to ASCII): look-alike characters cannot hide ".svg"
-            || 'svg' === pathinfo(DownloadedFile::sanitizeFilename($this->getFileName()), PATHINFO_EXTENSION);
+            || 'svg' === pathinfo(DownloadedFile::sanitizeFilename($this->getFileName()), PATHINFO_EXTENSION)
+            || $this->hasSvgContent($file);
 
         if (!$isSvg) {
-            return;
+            return null;
         }
 
         $dirtySvg = file_get_contents($file->getPathname());
         if (false === $dirtySvg) {
-            return;
+            return null;
         }
 
         $sanitizer = new Sanitizer();
@@ -209,26 +211,56 @@ abstract class AbstractDocumentFactory
         $cleanSvg = $sanitizer->sanitize($dirtySvg);
 
         if (false === $cleanSvg) {
-            throw new \RuntimeException(sprintf('SVG file "%s" could not be sanitized.', $this->getFileName()));
+            $this->logger->warning('SVG file could not be sanitized.', ['filename' => $this->getFileName()]);
+
+            throw new DocumentTypeNotAllowedException($this->getFileName(), 'svg');
         }
 
-        file_put_contents($file->getPathname(), $cleanSvg);
-        $document->setMimeType('image/svg+xml');
+        return $cleanSvg;
+    }
+
+    private function writeSanitizedSvg(File $file, DocumentInterface $document, ?string $cleanSvg): void
+    {
+        if (null !== $cleanSvg) {
+            file_put_contents($file->getPathname(), $cleanSvg);
+            $document->setMimeType('image/svg+xml');
+        }
+    }
+
+    /**
+     * Whether the root element of the file is an SVG one.
+     */
+    private function hasSvgContent(File $file): bool
+    {
+        $previous = libxml_use_internal_errors(true);
+        try {
+            $reader = \XMLReader::open($file->getPathname(), null, \LIBXML_NONET);
+            while ($reader instanceof \XMLReader && $reader->read()) {
+                if (\XMLReader::ELEMENT === $reader->nodeType) {
+                    return 'svg' === strtolower($reader->localName);
+                }
+            }
+
+            return false;
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previous);
+        }
     }
 
     /**
      * Create a document from UploadedFile, Be careful, this method does not flush, only
      * persists current Document.
      *
-     * @param bool $allowEmpty Default false, requires a local file to create new document entity
+     * @param bool $allowEmpty      Default false, requires a local file to create new document entity
      * @param bool $allowDuplicates Default false, always import new document even if file already exists
-     * @return null|DocumentInterface
+     *
      * @throws FilesystemException
      * @throws DocumentTypeNotAllowedException
      */
     public function getDocument(bool $allowEmpty = false, bool $allowDuplicates = false): ?DocumentInterface
     {
-        if ($allowEmpty === false) {
+        if (false === $allowEmpty) {
             // Getter throw exception on null file
             $file = $this->getFile();
         } else {
@@ -236,7 +268,10 @@ abstract class AbstractDocumentFactory
         }
 
         if (null === $file) {
-            return null;
+            $document = $this->createDocument();
+            $this->persistDocument($document);
+
+            return $document;
         }
 
         if ($file instanceof UploadedFile && !$file->isValid()) {
@@ -254,10 +289,10 @@ abstract class AbstractDocumentFactory
             $existingDocument = $this->documentFinder->findOneByHashAndAlgorithm($fileHash, $this->getHashAlgorithm());
             // Never reuse a private document: its file and metadata must not be shared with the uploader.
             if (null !== $existingDocument && !$existingDocument->isPrivate()) {
-                if (
-                    $existingDocument->isRaw() &&
-                    null !== $existingDownscaledDocument = $existingDocument->getDownscaledDocument()
-                ) {
+                /*
+                 * If existing document is a RAW, serve its downscaled version
+                 */
+                if (null !== $existingDownscaledDocument = $existingDocument->getDownscaledDocument()) {
                     $existingDocument = $existingDownscaledDocument;
                 }
                 if (null !== $this->folder) {
@@ -267,7 +302,11 @@ abstract class AbstractDocumentFactory
                 $this->logger->info(sprintf(
                     'File %s already exists with same checksum, do not upload it twice.',
                     $existingDocument->getFilename()
-                ));
+                ), [
+                    'path' => $existingDocument->getMountPath(),
+                ]);
+                (new Filesystem())->remove($file->getPathname());
+
                 return $existingDocument;
             }
         }
@@ -283,14 +322,14 @@ abstract class AbstractDocumentFactory
         $this->parseSvgMimeType($document);
 
         if (
-            $document instanceof FileHashInterface &&
-            false !== $fileHash
+            $document instanceof FileHashInterface
+            && false !== $fileHash
         ) {
             $document->setFileHash($fileHash);
             $document->setFileHashAlgorithm($this->getHashAlgorithm());
         }
 
-        $this->sanitizeSvgFileIfNeeded($file, $document);
+        $this->writeSanitizedSvg($file, $document, $this->getSanitizedSvg($file, $document->getMimeType()));
         $this->moveFile($file, $document);
         $this->persistDocument($document);
 
@@ -305,8 +344,6 @@ abstract class AbstractDocumentFactory
     /**
      * Updates a document from UploadedFile, Be careful, this method does not flush.
      *
-     * @param DocumentInterface $document
-     * @return DocumentInterface
      * @throws FilesystemException
      * @throws DocumentTypeNotAllowedException
      */
@@ -322,6 +359,8 @@ abstract class AbstractDocumentFactory
         }
 
         $this->assertFileTypeIsAllowed($this->getFileName());
+        // Before the previous file is deleted: an SVG may be refused.
+        $cleanSvg = $this->getSanitizedSvg($file, $file instanceof UploadedFile ? $file->getClientMimeType() : $file->getMimeType());
 
         if ($document->isLocal() && null !== $mountPath = $document->getMountPath()) {
             /*
@@ -332,7 +371,17 @@ abstract class AbstractDocumentFactory
             }
         }
 
-        if (DownloadedFile::sanitizeFilename($this->getFileName()) == $document->getFilename()) {
+        $newFilename = DownloadedFile::sanitizeFilename($this->getFileName());
+        $rawDocument = $document->getRawDocument();
+        if (
+            $newFilename == $document->getFilename()
+            // Never write over the raw document file: it is deleted with the raw document.
+            || (
+                null !== $rawDocument
+                && $newFilename === $rawDocument->getFilename()
+                && $rawDocument->getMountFolderPath() === $document->getMountFolderPath()
+            )
+        ) {
             $previousFolder = $document->getMountFolderPath();
 
             if (null !== $previousFolder && $this->documentsStorage->directoryExists($previousFolder)) {
@@ -343,7 +392,7 @@ abstract class AbstractDocumentFactory
                 }
             }
 
-            $document->setFolder(\mb_substr(hash("crc32b", date('YmdHi')), 0, 12));
+            $document->setFolder(DocumentFolderGenerator::generateFolderName());
         }
 
         $document->setFilename($this->getFileName());
@@ -353,16 +402,39 @@ abstract class AbstractDocumentFactory
             $document->setMimeType($file->getMimeType() ?? '');
         }
         $this->parseSvgMimeType($document);
-        $this->sanitizeSvgFileIfNeeded($file, $document);
+        $this->refreshFileMetadata($file, $document);
+        $this->writeSanitizedSvg($file, $document, $cleanSvg);
         $this->moveFile($file, $document);
 
         return $document;
     }
 
     /**
-     * @param File $localFile
-     * @param DocumentInterface $document
-     * @return void
+     * Metadata derived from the previous file must not survive a file replacement: read what is cheap
+     * from the new file right away, and reset the rest so document message handlers compute it again.
+     */
+    private function refreshFileMetadata(File $file, DocumentInterface $document): void
+    {
+        if ($document instanceof SizeableInterface) {
+            // Size handlers skip documents that already have a size.
+            $document->setImageWidth(0);
+            $document->setImageHeight(0);
+        }
+        if ($document instanceof TimeableInterface) {
+            $document->setMediaDuration(0);
+        }
+        if ($document instanceof DisplayableInterface) {
+            $document->setImageAverageColor(null);
+        }
+        if ($document instanceof FileHashInterface) {
+            // Same hash as getDocument() so duplicate detection never serves this document for its previous file.
+            $fileHash = hash_file($this->getHashAlgorithm(), $file->getPathname());
+            $document->setFileHash(false !== $fileHash ? $fileHash : null);
+            $document->setFileHashAlgorithm(false !== $fileHash ? $this->getHashAlgorithm() : null);
+        }
+    }
+
+    /**
      * @throws FilesystemException
      */
     public function moveFile(File $localFile, DocumentInterface $document): void
@@ -380,9 +452,6 @@ abstract class AbstractDocumentFactory
         }
     }
 
-    /**
-     * @return string
-     */
     protected function getFileName(): string
     {
         $file = $this->getFile();
@@ -391,8 +460,8 @@ abstract class AbstractDocumentFactory
             $fileName = $file->getClientOriginalName();
         } elseif (
             $file instanceof DownloadedFile
-            && $file->getOriginalFilename() !== null
-            && $file->getOriginalFilename() !== ''
+            && null !== $file->getOriginalFilename()
+            && '' !== $file->getOriginalFilename()
         ) {
             $fileName = $file->getOriginalFilename();
         } else {
@@ -405,9 +474,6 @@ abstract class AbstractDocumentFactory
     /**
      * Create a Document from an external URL.
      *
-     * @param string $downloadUrl
-     *
-     * @return DocumentInterface|null
      * @throws FilesystemException
      */
     public function getDocumentFromUrl(string $downloadUrl): ?DocumentInterface
@@ -416,6 +482,7 @@ abstract class AbstractDocumentFactory
         if (null !== $downloadedFile) {
             return $this->setFile($downloadedFile)->getDocument();
         }
+
         return null;
     }
 }
