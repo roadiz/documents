@@ -76,9 +76,8 @@ final class AbstractDocumentFactoryTest extends TestCase
             ['report.pdf'],
             ['noext'],
             ['logo.svg'],
-            // The base name is not an extension.
             ['rss.svg'],
-            ['atom.png'],
+            ['atom.min.png'],
             ['data.xml'],
             ['track.gpx'],
             ['map.kml'],
@@ -87,7 +86,7 @@ final class AbstractDocumentFactoryTest extends TestCase
 
     public function testGetDocumentRejectsForbiddenFileType(): void
     {
-        $path = tempnam(sys_get_temp_dir(), 'roadiz_test_') . '.php';
+        $path = tempnam(sys_get_temp_dir(), 'roadiz_test_').'.php';
         file_put_contents($path, '<?php echo "evil"; ?>');
 
         try {
@@ -109,8 +108,8 @@ final class AbstractDocumentFactoryTest extends TestCase
             ["\u{017F}vg", $svg],
             // Recognized by its content, whatever its name and declared type.
             ['png', $svg],
-            ['xml', '<?xml version="1.0"?><!-- ' . str_repeat('comment ', 1000) . '-->' . $svg],
-            ['bin', "\xFF\xFE" . mb_convert_encoding('<?xml version="1.0" encoding="UTF-16"?>' . $svg, 'UTF-16LE', 'UTF-8')],
+            ['xml', '<?xml version="1.0"?><!-- '.str_repeat('comment ', 1000).'-->'.$svg],
+            ['bin', "\xFF\xFE".mb_convert_encoding('<?xml version="1.0" encoding="UTF-16"?>'.$svg, 'UTF-16LE', 'UTF-8')],
         ];
     }
 
@@ -121,12 +120,12 @@ final class AbstractDocumentFactoryTest extends TestCase
     {
         $written = null;
         $storage = $this->storage($written);
-        $created = $this->createStorageFactory($storage)->setFile($this->upload('evil.' . $extension, $svg))->getDocument();
+        $created = $this->createStorageFactory($storage)->setFile($this->upload('evil.'.$extension, $svg))->getDocument();
         self::assertSanitized($written, $created);
 
         $written = null;
         $updated = (new SimpleDocument())->setFolder('folder')->setFilename('previous.png')->setMimeType('image/png');
-        $this->createStorageFactory($storage)->setFile($this->upload('evil.' . $extension, $svg))->updateDocument($updated);
+        $this->createStorageFactory($storage)->setFile($this->upload('evil.'.$extension, $svg))->updateDocument($updated);
         self::assertSanitized($written, $updated);
     }
 

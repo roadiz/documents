@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace RZ\Roadiz\Documents;
 
-use DOMNamedNodeMap;
 use League\Flysystem\FilesystemException;
 use League\Flysystem\FilesystemOperator;
 use RZ\Roadiz\Documents\Models\DocumentInterface;
@@ -12,56 +11,45 @@ use RZ\Roadiz\Documents\Models\DocumentInterface;
 final class SvgSizeResolver
 {
     private ?\DOMDocument $xmlDocument = null;
-    private ?\DOMNode $svgNode = null;
+    private ?\DOMElement $svgNode = null;
 
     public function __construct(
         private readonly DocumentInterface $document,
-        private readonly FilesystemOperator $documentsStorage
+        private readonly FilesystemOperator $documentsStorage,
     ) {
     }
 
     /**
      * @return array|null [$x, $y, $width, $height]
      */
-    protected function getViewBoxAttributes(): ?array
+    private function getViewBoxAttributes(): ?array
     {
-        try {
-            $viewBox = $this->getSvgNodeAttributes()->getNamedItem('viewBox');
-            if (null !== $viewBox && $viewBox->textContent !== "") {
-                return explode(' ', $viewBox->textContent);
-            }
-        } catch (\RuntimeException $exception) {
-            return null;
+        $viewBox = $this->getSvgNodeAttributes()->getNamedItem('viewBox');
+        if (null !== $viewBox && '' !== $viewBox->textContent) {
+            return explode(' ', $viewBox->textContent);
+        }
+
+        return null;
+    }
+
+    private function getIntegerAttribute(string $name): ?int
+    {
+        $attribute = $this->getSvgNodeAttributes()->getNamedItem($name);
+        if (
+            null !== $attribute
+            && '' !== $attribute->textContent
+            && !\str_contains($attribute->textContent, '%')
+        ) {
+            return (int) $attribute->textContent;
         }
 
         return null;
     }
 
     /**
-     * @param string $name
-     * @return int|null
-     */
-    protected function getIntegerAttribute(string $name): ?int
-    {
-        try {
-            $attribute = $this->getSvgNodeAttributes()->getNamedItem($name);
-            if (
-                null !== $attribute
-                && $attribute->textContent !== ""
-                && !\str_contains($attribute->textContent, '%')
-            ) {
-                return (int) $attribute->textContent;
-            }
-        } catch (\RuntimeException $exception) {
-            return null;
-        }
-        return null;
-    }
-
-    /**
-     * First, find width attr, then resolve width from viewBox.
+     * First, find width attr, then resolve width from viewBox, 0 when the SVG has neither.
      *
-     * @return int
+     * @throws \RuntimeException when the file cannot be read or is not an SVG
      */
     public function getWidth(): int
     {
@@ -73,6 +61,7 @@ final class SvgSizeResolver
         $viewBoxAttr = $this->getViewBoxAttributes();
         if (null !== $viewBoxAttr) {
             [$x, $y, $width, $height] = $viewBoxAttr;
+
             return (int) $width;
         }
 
@@ -80,9 +69,9 @@ final class SvgSizeResolver
     }
 
     /**
-     * First, find height attr, then resolve height from viewBox.
+     * First, find height attr, then resolve height from viewBox, 0 when the SVG has neither.
      *
-     * @return int
+     * @throws \RuntimeException when the file cannot be read or is not an SVG
      */
     public function getHeight(): int
     {
@@ -93,6 +82,7 @@ final class SvgSizeResolver
         $viewBoxAttr = $this->getViewBoxAttributes();
         if (null !== $viewBoxAttr) {
             [$x, $y, $width, $height] = $viewBoxAttr;
+
             return (int) $height;
         }
 
@@ -103,10 +93,11 @@ final class SvgSizeResolver
     {
         if (null === $this->svgNode) {
             $svg = $this->getDOMDocument()->getElementsByTagName('svg');
-            if (!isset($svg[0])) {
+            $node = $svg->item(0);
+            if (!$node instanceof \DOMElement) {
                 throw new \RuntimeException('SVG does not contain a valid <svg> tag');
             }
-            $this->svgNode = $svg[0];
+            $this->svgNode = $node;
         }
 
         return $this->svgNode;
@@ -114,13 +105,7 @@ final class SvgSizeResolver
 
     private function getSvgNodeAttributes(): \DOMNamedNodeMap
     {
-        /** @var DOMNamedNodeMap|null $attributes */
-        $attributes = $this->getSvgNode()->attributes;
-        if (null === $attributes) {
-            throw new \RuntimeException('SVG tag <svg> does not contain any attribute');
-        }
-
-        return $attributes;
+        return $this->getSvgNode()->attributes;
     }
 
     /**
@@ -133,12 +118,15 @@ final class SvgSizeResolver
             if (null === $mountPath) {
                 throw new \RuntimeException('SVG does not have file.');
             }
-            $this->xmlDocument = new \DOMDocument();
+            $xmlDocument = new \DOMDocument();
             $svgSource = $this->documentsStorage->read($mountPath);
-            if (false === $this->xmlDocument->loadXML($svgSource)) {
+            // No network access, and entities are not expanded (LIBXML_NOENT would expand them).
+            if ('' === $svgSource || false === @$xmlDocument->loadXML($svgSource, \LIBXML_NONET)) {
                 throw new \RuntimeException(sprintf('SVG (%s) could not be loaded.', $mountPath));
             }
+            $this->xmlDocument = $xmlDocument;
         }
+
         return $this->xmlDocument;
     }
 }
