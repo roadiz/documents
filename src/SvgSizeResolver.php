@@ -11,7 +11,7 @@ use RZ\Roadiz\Documents\Models\DocumentInterface;
 final class SvgSizeResolver
 {
     private ?\DOMDocument $xmlDocument = null;
-    private ?\DOMElement $svgNode = null;
+    private ?\DOMNode $svgNode = null;
 
     public function __construct(
         private readonly DocumentInterface $document,
@@ -93,11 +93,10 @@ final class SvgSizeResolver
     {
         if (null === $this->svgNode) {
             $svg = $this->getDOMDocument()->getElementsByTagName('svg');
-            $node = $svg->item(0);
-            if (!$node instanceof \DOMElement) {
+            if (!isset($svg[0])) {
                 throw new \RuntimeException('SVG does not contain a valid <svg> tag');
             }
-            $this->svgNode = $node;
+            $this->svgNode = $svg[0];
         }
 
         return $this->svgNode;
@@ -105,7 +104,13 @@ final class SvgSizeResolver
 
     private function getSvgNodeAttributes(): \DOMNamedNodeMap
     {
-        return $this->getSvgNode()->attributes;
+        /** @var \DOMNamedNodeMap|null $attributes */
+        $attributes = $this->getSvgNode()->attributes;
+        if (null === $attributes) {
+            throw new \RuntimeException('SVG tag <svg> does not contain any attribute');
+        }
+
+        return $attributes;
     }
 
     /**
@@ -120,7 +125,7 @@ final class SvgSizeResolver
             }
             $xmlDocument = new \DOMDocument();
             $svgSource = $this->documentsStorage->read($mountPath);
-            // No network access, and entities are not expanded (LIBXML_NOENT would expand them).
+            // No network access, and entities are not expanded.
             if ('' === $svgSource || false === @$xmlDocument->loadXML($svgSource, \LIBXML_NONET)) {
                 throw new \RuntimeException(sprintf('SVG (%s) could not be loaded.', $mountPath));
             }
